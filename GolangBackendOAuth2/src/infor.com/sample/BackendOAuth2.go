@@ -1,53 +1,107 @@
 package main
 
 import (
+	"encoding/json"
 	"golang.org/x/oauth2"
+	"io/ioutil"
 	"log"
 	"net/http"
-	"io/ioutil"
+	"os"
+	"path"
+	"strings"
+	"fmt"
+	"net/url"
+	"context"
+	"flag"
 )
 
-const mingleEndpoint string = "https://mingleinteg01-ionapi.mingledev.infor.com/AWSION_DEV/Mingle/"
-const mingleSocial string = mingleEndpoint + "SocialService.SVC"
+// IonApiCredentials matches the structure of the JSON credentials file
+type IonApiCredentials struct {
+	Ci   string `json:"ci"`
+	Cs   string `json:"cs"`
+	Pu   string `json:"pu"`
+	Oa   string `json:"oa"`
+	Ot   string `json:"ot"`
+	Or   string `json:"or"`
+	Saak string `json:"saak"`
+	Sask string `json:"sask"`
+	Iu   string `json:"iu"`
+	Ti   string `json:"ti"`
+}
+
+// loadCredentials reads and parses the credentials file
+func loadCredentials(file string) (IonApiCredentials, error) {
+	var creds IonApiCredentials
+	jsonFile, err := os.Open(file)
+	if err != nil {
+		return creds, err
+	}
+	defer jsonFile.Close()
+
+	byteValue, err := ioutil.ReadAll(jsonFile)
+	if err != nil {
+		return creds, err
+	}
+	if err := json.Unmarshal(byteValue, &creds); err != nil {
+		return creds, err
+	}
+	return creds, nil
+}
 
 func main() {
+	credentialsPath := flag.String("creds", "ion-api-credentials.json.example", "Path to the credentials file")
+	flag.Parse()
+
+	println("Loading credentials...")
+	creds, err := loadCredentials(*credentialsPath)
+	if err != nil {
+		log.Fatalf("Failed to load credentials from %s: %v", *credentialsPath, err)
+	}
 
 	println("Getting OAuth 2.0 token...")
 	conf := &oauth2.Config{
-		ClientID:     "AWSION_DEV~k0UIGQzDF0g0OCK37MGd_Dt-3WKELV1d1rP-OKv1DWc",
-		ClientSecret: "A_9Sz4zwZzGkYCFkUKr9IjHT_87gi4fsmipW1-_77f5jLyaXT800GvKFFLVs40jvTm-rY95ZycahP0WeT_pD2Q",
+		ClientID:     creds.Ci,
+		ClientSecret: creds.Cs,
 		Scopes:       []string{""},
 		Endpoint: oauth2.Endpoint{
-			AuthURL:  "https://mingleinteg01-sso.mingledev.infor.com/AWSION_DEV/as/authorization.oauth2",
-			TokenURL: "https://mingleinteg01-sso.mingledev.infor.com/AWSION_DEV/as/token.oauth2",
+			AuthURL:  path.Join(creds.Pu, creds.Oa),
+			TokenURL: path.Join(creds.Pu, creds.Ot),
 		},
 	}
 
-	tok, err := conf.PasswordCredentialsToken(oauth2.NoContext,
-		"AWSION_DEV#Bhqfl0x3ec9AWOx5_JBY96KD9fcVbQKREMe83ozDAxc3qrgXLk49eeFSMUSOND6AN2D8b6MqmltN4VbAfW24Nw",
-		"f7pFGxW-pXRC9R1DpZM0MM33ZiNxDgqRUesCbemorUO0hKlatzJqkrZOrlQgLtjen-S1RYhfXOwfXvY9etfHyg")
+	tok, err := conf.PasswordCredentialsToken(context.Background(), creds.Saak, creds.Sask)
 	if err != nil {
 		log.Fatal(err)
 	}
 	println("Received token: ", tok.TokenType, tok.AccessToken)
 
-	println("Making Ming.le API test query...")
-	req, err := http.NewRequest("GET", mingleSocial+"/User/Detail/", nil)
+	println("Making API test query...")
+	apiUrl := path.Join(creds.Iu, creds.Ti, "/M3/m3api-rest/execute/MMS200MI/GetServerTime")
+	req, err := http.NewRequest("GET", apiUrl, nil)
 	if err != nil {
 		log.Fatal(err)
 	}
 	req.Header.Add("Accept", "application/json")
 
-	clientMingle := conf.Client(oauth2.NoContext, tok)
-	respMingle, err := clientMingle.Do(req)
+	client := conf.Client(context.Background(), tok)
+	resp, err := client.Do(req)
 	if err != nil {
 		log.Fatal(err)
 	} else {
-		data, err := readAllData(respMingle)
+		data, err := readAllData(resp)
 		if err != nil {
 			log.Fatal(err)
 		}
 		println("Test response: ", len(string(data)))
+	}
+
+	if tok.RefreshToken != "" {
+		println("Revoking refresh token...")
+		revokeURL := path.Join(creds.Pu, creds.Or)
+		err = revokeToken(tok.RefreshToken, "refresh_token", revokeURL, creds.Ci, creds.Cs)
+		if err != nil {
+			log.Println("Error revoking refresh token:", err)
+		}
 	}
 
 	println("Done.")
@@ -56,4 +110,37 @@ func main() {
 func readAllData(resp *http.Response) ([]byte, error) {
 	defer resp.Body.Close()
 	return ioutil.ReadAll(resp.Body)
+}
+
+func revokeToken(token string, tokenType string, revokeURL string, clientID string, clientSecret string) error {
+	client := &http.Client{}
+	data := url.Values{}
+	data.Set("token", token)
+	data.Set("token_type_hint", tokenType)
+
+	req, err := http.NewRequest("POST", revokeURL, strings.NewReader(data.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, clientSecret)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, err := ioutil.ReadAll(resp.Body)
+		if err != nil {
+			log.Printf("Failed to read response body while revoking token. Status: %s", resp.Status)
+			return fmt.Errorf("failed to revoke token: %s", resp.Status)
+		}
+		log.Printf("Failed to revoke token. Status: %s, Body: %s", resp.Status, string(body))
+		return fmt.Errorf("failed to revoke token: %s", resp.Status)
+	}
+
+	println("Successfully revoked token:", tokenType)
+	return nil
 }
